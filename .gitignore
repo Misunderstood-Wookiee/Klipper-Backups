@@ -1,5 +1,6 @@
 .env
 secrets.conf
+/printer_data/config/freedi.cfg
 *.swp
 *.tmp
 printer-[0-9]*_[0-9]*.cfg
