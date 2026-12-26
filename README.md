@@ -13,19 +13,17 @@ manually when setting up the printer.
 
 ## Configuration tests
 
-Install Python 3.12 or newer and run the same checks used by GitHub Actions:
+With Python 3.12 or newer, install the test dependencies once:
 
 ```sh
 python -m pip install -r requirements-test.txt
+```
+
+Run the tests offline:
+
+```sh
 python -m unittest discover -s tests -v
 ```
 
-The tests parse the `.cfg` files, check the includes from `printer.cfg`, compile
-G-code templates with Klipper's Jinja delimiters, and exercise nozzle-wipe
-safety behavior using simulated printer state. GitHub Actions runs them on
-pushes, pull requests, and manual dispatch.
-
-These are offline checks, not a Klipper startup or hardware simulation. They
-cannot validate hardware pins, installed extensions, all configuration values,
-or whether movements are safe on the printer. Wildcard includes may match no
-files, as they do in Klipper.
+GitHub Actions also runs the tests on pushes and pull requests. These checks do
+not replace Klipper startup or hardware validation.

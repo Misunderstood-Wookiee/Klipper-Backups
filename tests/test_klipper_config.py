@@ -1,11 +1,13 @@
 import ast
 import configparser
 import glob
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from jinja2 import Environment, StrictUndefined
+from jinja2 import Environment, StrictUndefined, TemplateError
 
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "printer_data" / "config"
@@ -21,9 +23,41 @@ def load_config(path):
     parser = configparser.RawConfigParser(
         strict=False, inline_comment_prefixes=("#", ";")
     )
-    with path.open(encoding="utf-8") as config_file:
-        parser.read_file(config_file)
+    parser.read_file(io.StringIO(config_text(path)), source=str(path))
     return parser
+
+
+def config_text(path):
+    return "\n".join(
+        line.split("#", 1)[0] for line in path.read_text(encoding="utf-8").splitlines()
+    )
+
+
+def duplicate_options(path):
+    lines = config_text(path).splitlines()
+    duplicates = []
+    while True:
+        parser = configparser.RawConfigParser(
+            strict=True, inline_comment_prefixes=("#", ";")
+        )
+        try:
+            parser.read_file(io.StringIO("\n".join(lines)), source=str(path))
+            return duplicates
+        except configparser.DuplicateOptionError as error:
+            duplicates.append((error.section, error.option, error.lineno))
+            lines[error.lineno - 1] = ""
+
+
+def validate_config(config):
+    for section in config.sections():
+        if section.lower().startswith(("gcode_macro ", "delayed_gcode ")):
+            if not config.has_option(section, "gcode"):
+                raise ValueError(f"[{section}] is missing gcode")
+        for option, value in config.items(section, raw=True):
+            if option == "gcode" or option.endswith("_gcode"):
+                TEMPLATES.from_string(value)
+            if section.lower().startswith("gcode_macro ") and option.startswith("variable_"):
+                json.dumps(ast.literal_eval(value), separators=(",", ":"))
 
 
 def check_includes(path, stack=()):
@@ -79,20 +113,49 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(paths, "No Klipper configuration files found")
         for path in paths:
             with self.subTest(path=path.relative_to(CONFIG_DIR)):
-                config = load_config(path)
-                for section in config.sections():
-                    if section.lower().startswith(("gcode_macro ", "delayed_gcode ")):
-                        self.assertIn("gcode", config[section], f"{path}: [{section}]")
-                    for option, value in config.items(section, raw=True):
-                        if option == "gcode" or option.endswith("_gcode"):
-                            with self.subTest(section=section, option=option):
-                                TEMPLATES.parse(value)
-                        if (
-                            section.lower().startswith("gcode_macro ")
-                            and option.startswith("variable_")
-                        ):
-                            with self.subTest(section=section, option=option):
-                                ast.literal_eval(value)
+                validate_config(load_config(path))
+
+    def test_no_unexpected_duplicate_options(self):
+        allowed = {
+            ("printer.cfg", "temperature_fan Mainboard_fan", "sensor_type"): 1,
+        }
+        for path in sorted(CONFIG_DIR.rglob("*.cfg")):
+            with self.subTest(path=path.relative_to(CONFIG_DIR)):
+                for section, option, line in duplicate_options(path):
+                    key = (path.relative_to(CONFIG_DIR).as_posix(), section, option)
+                    remaining = allowed.get(key, 0)
+                    self.assertGreater(
+                        remaining, 0, f"{path}:{line}: duplicate {option} in [{section}]"
+                    )
+                    allowed[key] = remaining - 1
+
+    def test_rejects_bad_config_templates_and_variables(self):
+        cases = (
+            ("broken option\n", configparser.Error),
+            ("[gcode_macro BAD]\ndescription: no gcode\n", ValueError),
+            ("[gcode_macro BAD]\ngcode:\n  {% if %}\n", TemplateError),
+            ("[gcode_macro BAD]\ngcode:\n  {1|unknown_filter}\n", TemplateError),
+            ("[gcode_macro BAD]\nvariable_data: {1, 2}\ngcode:\n  G28\n", TypeError),
+            ('[gcode_macro BAD]\ngcode:\n  {"hello#world"}\n', TemplateError),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bad.cfg"
+            for content, error in cases:
+                with self.subTest(content=content), self.assertRaises(error):
+                    path.write_text(content, encoding="utf-8")
+                    validate_config(load_config(path))
+
+    def test_duplicate_detection_reports_all_duplicate_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "duplicates.cfg"
+            path.write_text(
+                "[printer]\noption: 1\noption: 2\noption: 3\nother: 1\nother: 2\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                duplicate_options(path),
+                [("printer", "option", 3), ("printer", "option", 4), ("printer", "other", 6)],
+            )
 
     def test_printer_includes_exist_and_are_not_recursive(self):
         check_includes(CONFIG_DIR / "printer.cfg")
