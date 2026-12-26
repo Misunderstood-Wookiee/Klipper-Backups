@@ -3,6 +3,7 @@ import configparser
 import glob
 import io
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -205,6 +206,22 @@ class CleanNozzleTests(unittest.TestCase):
         self.assertNotIn("M104 S0", output)
         self.assertNotIn("_CLEAN_NOZZLE_COOL", output)
         self.assertNotIn("G28", output)
+
+
+class PrintStartTests(unittest.TestCase):
+    def test_beacon_calibration_uses_supported_temperature_wait(self):
+        config = load_config(CONFIG_DIR / "macros.cfg")
+        start = config["gcode_macro PRINT_START"]["gcode"]
+        warmup = re.search(
+            r"(?m)^\s*M109\s+S200\s*(?:;[^\n]*)?\n\s*G28 Z CALIBRATE=1\b",
+            start,
+        )
+        self.assertIsNotNone(warmup, "Expected M109 S200 immediately before Beacon calibration")
+        output = TEMPLATES.from_string(config["gcode_macro M109"]["gcode"]).render(
+            params={"S": "200"}
+        )
+        self.assertIn("M104 S200", output)
+        self.assertIn("TEMPERATURE_WAIT SENSOR=extruder MINIMUM=200.0 MAXIMUM=201.0", output)
 
 
 if __name__ == "__main__":
