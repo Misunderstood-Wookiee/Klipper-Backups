@@ -1,0 +1,148 @@
+import ast
+import configparser
+import glob
+import tempfile
+import unittest
+from pathlib import Path
+
+from jinja2 import Environment, StrictUndefined
+
+
+CONFIG_DIR = Path(__file__).resolve().parents[1] / "printer_data" / "config"
+NOZZLE_CONFIG = CONFIG_DIR / "modules" / "helper_scripts" / "clean_nozzle.cfg"
+TEMPLATES = Environment(
+    variable_start_string="{",
+    variable_end_string="}",
+    undefined=StrictUndefined,
+)
+
+
+def load_config(path):
+    parser = configparser.RawConfigParser(
+        strict=False, inline_comment_prefixes=("#", ";")
+    )
+    with path.open(encoding="utf-8") as config_file:
+        parser.read_file(config_file)
+    return parser
+
+
+def check_includes(path, stack=()):
+    path = path.resolve()
+    if path in stack:
+        raise ValueError(f"Recursive include: {path}")
+    config = load_config(path)
+    for section in config.sections():
+        if not section.startswith("include "):
+            continue
+        pattern = section[len("include ") :].strip()
+        matches = sorted(glob.glob(str(path.parent / pattern)))
+        if not matches and not glob.has_magic(pattern):
+            raise FileNotFoundError(f"{path}: missing include {pattern}")
+        for match in matches:
+            check_includes(Path(match), (*stack, path))
+
+
+def macro_variables(section):
+    return {
+        key[len("variable_") :]: ast.literal_eval(value)
+        for key, value in section.items()
+        if key.startswith("variable_")
+    }
+
+
+def reject_action(message):
+    raise ValueError(message)
+
+
+def render_nozzle(*, state="standby", homed="xyz", temperature=180, settings=None, params=None):
+    section = load_config(NOZZLE_CONFIG)["gcode_macro CLEAN_NOZZLE"]
+    variables = macro_variables(section)
+    variables.update(settings or {})
+    printer = {
+        "gcode_macro CLEAN_NOZZLE": variables,
+        "toolhead": {
+            "homed_axes": homed,
+            "axis_minimum": {"x": -10, "y": 0, "z": 0},
+            "axis_maximum": {"x": 250, "y": 250, "z": 250},
+        },
+        "extruder": {"temperature": temperature},
+        "print_stats": {"state": state},
+    }
+    return TEMPLATES.from_string(section["gcode"]).render(
+        printer=printer, params=params or {}, action_raise_error=reject_action
+    )
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_config_files_parse_and_gcode_templates_compile(self):
+        paths = sorted(CONFIG_DIR.rglob("*.cfg"))
+        self.assertTrue(paths, "No Klipper configuration files found")
+        for path in paths:
+            with self.subTest(path=path.relative_to(CONFIG_DIR)):
+                config = load_config(path)
+                for section in config.sections():
+                    if section.lower().startswith(("gcode_macro ", "delayed_gcode ")):
+                        self.assertIn("gcode", config[section], f"{path}: [{section}]")
+                    for option, value in config.items(section, raw=True):
+                        if option == "gcode" or option.endswith("_gcode"):
+                            with self.subTest(section=section, option=option):
+                                TEMPLATES.parse(value)
+                        if (
+                            section.lower().startswith("gcode_macro ")
+                            and option.startswith("variable_")
+                        ):
+                            with self.subTest(section=section, option=option):
+                                ast.literal_eval(value)
+
+    def test_printer_includes_exist_and_are_not_recursive(self):
+        check_includes(CONFIG_DIR / "printer.cfg")
+
+    def test_include_validation_rejects_missing_files_and_cycles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = root / "printer.cfg"
+            main.write_text("[include missing.cfg]\n", encoding="utf-8")
+            with self.assertRaises(FileNotFoundError):
+                check_includes(main)
+            main.write_text("[include child.cfg]\n", encoding="utf-8")
+            (root / "child.cfg").write_text("[include printer.cfg]\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Recursive include"):
+                check_includes(main)
+            main.write_text("[include optional/*.cfg]\n", encoding="utf-8")
+            check_includes(main)
+
+
+class CleanNozzleTests(unittest.TestCase):
+    def test_cold_unhomed_printer_homes_heats_and_verifies_before_wiping(self):
+        output = render_nozzle(
+            homed="",
+            temperature=20,
+            settings={"wipe_temp": 180, "min_wipe_temp": 150, "end_x": -7, "end_y": 160},
+        )
+        self.assertLess(output.index("G28"), output.index("_CLEAN_NOZZLE_CHECK_HOMED"))
+        self.assertLess(output.index("M109 S180.0"), output.index("_CLEAN_NOZZLE_CHECK_TEMP"))
+        self.assertLess(output.index("_CLEAN_NOZZLE_CHECK_POSITION"), output.index("G1 X-7 Y160"))
+        self.assertIn("RESTORE_GCODE_STATE NAME=CLEAN_NOZZLE_STATE", output)
+
+    def test_printing_and_paused_do_not_power_down_or_rehome(self):
+        for state in ("printing", "paused"):
+            with self.subTest(state=state):
+                output = render_nozzle(state=state)
+                self.assertNotIn("M104 S0", output)
+                self.assertNotIn("_CLEAN_NOZZLE_COOL", output)
+                self.assertNotIn("G28", output)
+
+    def test_invalid_settings_are_rejected(self):
+        for settings in ({"passes": 0}, {"safe_travel_z": 300}, {"position_tolerance": 0}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                render_nozzle(settings=settings)
+
+    def test_cleanup_can_be_disabled_for_one_wipe(self):
+        output = render_nozzle(params={"HOME_AFTER_WIPE": "0", "POWERDOWN_AFTER_WIPE": "0"})
+        self.assertNotIn("M104 S0", output)
+        self.assertNotIn("_CLEAN_NOZZLE_COOL", output)
+        self.assertNotIn("G28", output)
+
+
+if __name__ == "__main__":
+    unittest.main()
