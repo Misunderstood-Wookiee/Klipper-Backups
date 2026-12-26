@@ -213,7 +213,8 @@ class PrintStartTests(unittest.TestCase):
         config = load_config(CONFIG_DIR / "macros.cfg")
         start = config["gcode_macro PRINT_START"]["gcode"]
         warmup = re.search(
-            r"(?m)^\s*M109\s+S200\s*(?:;[^\n]*)?\n\s*G28 Z CALIBRATE=1\b",
+            r"(?m)^\s*M109\s+S200\s*(?:;[^\n]*)?\n\s*_CALIBRATION_CAMERA_BEGIN"
+            r"\s*\n\s*G28 Z METHOD=contact CALIBRATE=1\b",
             start,
         )
         self.assertIsNotNone(warmup, "Expected M109 S200 immediately before Beacon calibration")
@@ -222,6 +223,45 @@ class PrintStartTests(unittest.TestCase):
         )
         self.assertIn("M104 S200", output)
         self.assertIn("TEMPERATURE_WAIT SENSOR=extruder MINIMUM=200.0 MAXIMUM=201.0", output)
+
+
+class HomingTests(unittest.TestCase):
+    def render_home(self, params, rawparams):
+        config = load_config(CONFIG_DIR / "macros.cfg")
+        printer = {
+            "configfile": {"settings": {
+                "tmc2209 stepper_x": {"run_current": 1.0},
+                "tmc2209 stepper_y": {"run_current": 1.0},
+            }},
+            "toolhead": {
+                "homed_axes": "xyz",
+                "axis_maximum": {"x": 280, "y": 280},
+                "position": {"x": 0, "y": 0},
+            },
+        }
+        return TEMPLATES.from_string(config["gcode_macro G28"]["gcode"]).render(
+            params=params, rawparams=rawparams, printer=printer,
+        )
+
+    def test_beacon_options_are_forwarded_to_z_only(self):
+        output = self.render_home(
+            {"Z": "0", "METHOD": "=contact", "CALIBRATE": "=1"},
+            "Z METHOD=contact CALIBRATE=1",
+        )
+        self.assertIn("G28.1 Z METHOD=contact CALIBRATE=1", output)
+        self.assertNotIn("G28.1 X", output)
+        self.assertNotIn("G28.1 Y", output)
+
+    def test_proximity_value_does_not_request_x_homing(self):
+        output = self.render_home({"Z": "0", "METHOD": "=proximity"}, "Z METHOD=proximity")
+        self.assertIn("G28.1 Z METHOD=proximity", output)
+        self.assertNotIn("G28.1 X", output)
+
+    def test_no_axis_homes_all_and_preserves_calibration_override(self):
+        output = self.render_home({"CALIBRATE": "=0"}, "CALIBRATE=0")
+        self.assertIn("G28.1 X", output)
+        self.assertIn("G28.1 Y", output)
+        self.assertIn("G28.1 Z CALIBRATE=0", output)
 
 
 if __name__ == "__main__":
